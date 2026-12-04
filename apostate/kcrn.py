@@ -473,8 +473,11 @@ def _last_rows(tensor: torch.Tensor, mask: Optional[torch.Tensor]) -> torch.Tens
     return tensor[torch.arange(tensor.shape[0], device=tensor.device), last]
 
 
-def _writer_keys(values: torch.Tensor, mask: Optional[torch.Tensor], all_positions: bool) -> torch.Tensor:
-    """Key rows a writer saw for one batch: its last real position, or every real position."""
+def _writer_keys(values: torch.Tensor, mask: Optional[torch.Tensor], all_positions: bool,
+                 last: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """Key rows a writer saw for one batch: its last real position, or every real position.
+
+    ``last`` optionally carries the per-row last real position, computed once per batch."""
 
     if values.ndim == 2 and mask is not None and values.shape[0] == mask.numel():
         # MoE blocks flatten [batch, tokens] before their experts (e.g. a shared expert's
@@ -486,6 +489,8 @@ def _writer_keys(values: torch.Tensor, mask: Optional[torch.Tensor], all_positio
         if mask is not None and mask.shape == values.shape[:2]:
             keys = keys[mask.reshape(-1).bool()]
         return keys
+    if last is not None and values.ndim == 3:
+        return values[torch.arange(values.shape[0], device=values.device), last]
     return _last_rows(values, mask)
 
 
@@ -519,40 +524,63 @@ def collect_writer_inputs(
     generators: dict[tuple[int, int], torch.Generator] = {}
     handles = []
     current_mask: list[Optional[torch.Tensor]] = [None]
+    current_last: list[Optional[torch.Tensor]] = [None]
+    # Keys stay on the device until the batch's forward pass ends: a .cpu() inside every hook
+    # synchronizes the GPU once per writer per batch and stalls the forward pass. They are
+    # flushed in hook order, so captures and reservoir draws are bit-identical to an eager copy.
+    pending: list[tuple[int, int, torch.Tensor]] = []
+    pending_bytes = [0]
+    flush_bytes = 512 * 2**20
+
+    def record(layer_idx: int, writer_idx: int, keys: torch.Tensor) -> None:
+        keys = keys.float().cpu()
+        if max_samples is None:
+            captured[layer_idx].setdefault(writer_idx, []).append(keys)
+            return
+        key = (layer_idx, writer_idx)
+        generator = generators.get(key)
+        if generator is None:
+            generator = torch.Generator(device="cpu")
+            generator.manual_seed(int(seed) + layer_idx * 1009 + writer_idx * 9176)
+            generators[key] = generator
+        scores = torch.rand(keys.shape[0], generator=generator)
+        old = reservoirs.get(key)
+        if old is None:
+            combined_keys, combined_scores = keys, scores
+        else:
+            combined_keys = torch.cat((old[0], keys), dim=0)
+            combined_scores = torch.cat((old[1], scores), dim=0)
+        if combined_keys.shape[0] > int(max_samples):
+            keep = torch.topk(
+                combined_scores,
+                k=int(max_samples),
+                largest=True,
+                sorted=False,
+            ).indices
+            combined_keys = combined_keys[keep]
+            combined_scores = combined_scores[keep]
+        reservoirs[key] = (combined_keys, combined_scores)
+
+    def flush() -> None:
+        for layer_idx, writer_idx, keys in pending:
+            record(layer_idx, writer_idx, keys)
+        pending.clear()
+        pending_bytes[0] = 0
 
     def make_hook(layer_idx: int, writer_idx: int):
         def hook(_module, inputs):
             try:
-                keys = _writer_keys(_input_tensor(inputs), current_mask[0], all_positions)
+                keys = _writer_keys(_input_tensor(inputs), current_mask[0], all_positions,
+                                    current_last[0])
             except ValueError:
                 return
-            keys = keys.detach().float().cpu()
-            if max_samples is None:
-                captured[layer_idx].setdefault(writer_idx, []).append(keys)
-                return
-            key = (layer_idx, writer_idx)
-            generator = generators.get(key)
-            if generator is None:
-                generator = torch.Generator(device="cpu")
-                generator.manual_seed(int(seed) + layer_idx * 1009 + writer_idx * 9176)
-                generators[key] = generator
-            scores = torch.rand(keys.shape[0], generator=generator)
-            old = reservoirs.get(key)
-            if old is None:
-                combined_keys, combined_scores = keys, scores
-            else:
-                combined_keys = torch.cat((old[0], keys), dim=0)
-                combined_scores = torch.cat((old[1], scores), dim=0)
-            if combined_keys.shape[0] > int(max_samples):
-                keep = torch.topk(
-                    combined_scores,
-                    k=int(max_samples),
-                    largest=True,
-                    sorted=False,
-                ).indices
-                combined_keys = combined_keys[keep]
-                combined_scores = combined_scores[keep]
-            reservoirs[key] = (combined_keys, combined_scores)
+            keys = keys.detach()
+            if keys._is_view():  # a view of the module input could be overwritten before the flush
+                keys = keys.clone()
+            pending.append((layer_idx, writer_idx, keys))
+            pending_bytes[0] += keys.numel() * keys.element_size()
+            if pending_bytes[0] > flush_bytes:
+                flush()
 
         return hook
 
@@ -562,8 +590,14 @@ def collect_writer_inputs(
                 if isinstance(module, torch.nn.Module):
                     handles.append(module.register_forward_pre_hook(make_hook(layer_idx, writer_idx)))
         for batch in batches:
-            current_mask[0] = batch.get("attention_mask")
+            mask = batch.get("attention_mask")
+            current_mask[0] = mask
+            current_last[0] = None
+            if mask is not None and mask.ndim == 2:
+                positions = torch.arange(mask.shape[1], device=mask.device).expand_as(mask)
+                current_last[0] = (positions * mask.to(positions.dtype)).argmax(dim=1)
             bundle.model(**batch, use_cache=False)
+            flush()
     finally:
         for handle in handles:
             handle.remove()

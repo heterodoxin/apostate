@@ -159,13 +159,15 @@ def collect_activations(
     per_layer: List[List[torch.Tensor]] = [[] for _ in range(bundle.num_layers)]
     handles = []
     current_mask: List[torch.Tensor | None] = [None]
+    # Rows stay on the device until the forward pass ends: a .cpu() inside each layer's hook
+    # synchronizes the GPU once per layer per batch and stalls the forward pass.
+    pending: List[tuple[int, torch.Tensor]] = []
 
     def make_hook(layer: int):
         def hook(_mod, _inp, out):
             t = _out_tensor(out)
-            per_layer[layer].append(
-                _last_token_rows(t, current_mask[0]).detach().to(torch.float16).cpu()
-            )
+            rows = _last_token_rows(t, current_mask[0]).detach().to(torch.float16)
+            pending.append((layer, rows.clone() if rows._is_view() else rows))
         return hook
 
     for layer, mod in enumerate(bundle.direction_layers()):
@@ -175,6 +177,9 @@ def collect_activations(
         for enc in batches:
             current_mask[0] = enc.get("attention_mask")
             model(**enc, use_cache=False)
+            for layer, rows in pending:
+                per_layer[layer].append(rows.cpu())
+            pending.clear()
     finally:
         for h in handles:
             h.remove()
