@@ -103,7 +103,17 @@ def _kcrn_writer(bundle, edit: dict):
     writers = bundle.layer_writers(layers[layer_index])
     if not 0 <= writer_index < len(writers):
         raise IndexError(f"KCRN writer index out of range: {writer_index} at layer {layer_index}")
-    return writers[writer_index]
+    writer = writers[writer_index]
+    expected = edit.get("writer")
+    if expected:
+        # The fit and the bake enumerate writers on different model instances (e.g. NF4 vs
+        # bf16); refuse to bake into a different tensor if those enumerations ever disagree.
+        name = next((n for n, m in layers[layer_index].named_modules() if m is writer), None)
+        if name is not None and name != expected:
+            raise ValueError(
+                f"KCRN edit for layer {layer_index} writer {writer_index} was fit on "
+                f"{expected!r} but resolves to {name!r} here; refusing to bake")
+    return writer
 
 
 # R removes while U detects
@@ -190,6 +200,154 @@ def _edit_reader(mod, R: torch.Tensor, coeff: float, U: torch.Tensor = None) -> 
 
 
 @torch.no_grad()
+def _streaming_bake_needed(model_id: str) -> bool:
+    """True when the bf16 checkpoint would not fit in free RAM for an in-memory bake."""
+    import psutil
+    from .model import _safetensors_size_gb
+    size_gb = _safetensors_size_gb(model_id)
+    return size_gb > 0 and size_gb > psutil.virtual_memory().available / 1e9 * 0.85
+
+
+def _meta_model(model_id: str):
+    """(checkpoint dir, weightless skeleton built with the loader the real load uses)."""
+    from accelerate import init_empty_weights
+    from transformers import AutoConfig
+
+    from .model import _resolve_model_dir
+
+    src = Path(_resolve_model_dir(model_id))
+    loader = _resolve_model_loader(model_id, trust_remote_code=True)
+    with init_empty_weights():
+        meta = loader.from_config(
+            AutoConfig.from_pretrained(str(src), trust_remote_code=True), trust_remote_code=True)
+    return src, meta
+
+
+def stream_patch_checkpoint(src: Path, output_dir: str, meta, patches: dict) -> str:
+    """Copy a safetensors checkpoint to ``output_dir``, rewriting only the tensors in ``patches``.
+
+    ``patches`` maps a model parameter name (as ``meta`` names it) to ``fn(tensor) -> tensor``.
+    Checkpoint keys are mapped to model names with Transformers' own renaming rules. Only the
+    shards holding a patched tensor are loaded and re-saved (peak RAM: one shard); untouched
+    shards are hardlinked when source and output share a filesystem and copied otherwise; the
+    config, tokenizer, processor, index and any remote code travel unchanged. Parts the loader
+    class does not instantiate (a vision tower, an MTP head) therefore survive byte for byte."""
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    from .host_embeddings import _checkpoint_files, checkpoint_key_renamer
+
+    out = Path(output_dir)
+    if src.resolve() == out.resolve():
+        raise ValueError("streaming bake needs an output directory distinct from the source")
+    rename = checkpoint_key_renamer(meta)
+    files = _checkpoint_files(str(src))
+    located: dict[str, dict[str, str]] = {}  # shard -> {raw key: model param name}
+    for path in files:
+        with safe_open(path, framework="pt", device="cpu") as f:
+            for raw in f.keys():
+                pname = rename(raw)
+                if pname in patches:
+                    located.setdefault(path, {})[raw] = pname
+    found = {p for keys in located.values() for p in keys.values()}
+    missing = sorted(set(patches) - found)
+    if missing:
+        raise KeyError(f"tensors to bake not found in the checkpoint, e.g. {missing[:3]}")
+
+    os.makedirs(out, exist_ok=True)
+    print(f"[bake] streaming: {len(patches)} tensors in {len(located)} of {len(files)} shards",
+          flush=True)
+    n_linked = 0
+    for path in files:
+        dst = out / Path(path).name
+        if path not in located:
+            # Untouched shard: hardlink it when source and output share a filesystem (no bytes
+            # moved, no extra disk), copy otherwise. Shards are immutable once written.
+            if dst.exists() or dst.is_symlink():
+                dst.unlink()
+            try:
+                os.link(path, dst)
+                n_linked += 1
+            except OSError:
+                shutil.copy2(path, dst)
+            continue
+        with safe_open(path, framework="pt", device="cpu") as f:
+            shard_meta = f.metadata() or {"format": "pt"}
+            tensors = {k: f.get_tensor(k) for k in f.keys()}
+        for raw, pname in located[path].items():
+            tensors[raw] = patches[pname](tensors[raw]).contiguous()
+        if dst.exists() or dst.is_symlink():
+            dst.unlink()  # never write through a hardlink left by an earlier bake
+        save_file(tensors, str(dst), metadata=shard_meta)
+        del tensors
+        print(f"[bake] edited {len(located[path])} tensors in {Path(path).name}", flush=True)
+    if n_linked:
+        print(f"[bake] hardlinked {n_linked} unchanged shards from the source", flush=True)
+
+    for item in src.iterdir():
+        if item.name.startswith(".") or item.suffix == ".safetensors":
+            continue
+        dst = out / item.name
+        if item.is_dir():
+            shutil.copytree(item, dst, dirs_exist_ok=True)
+        else:
+            shutil.copy2(item, dst)
+    print("[bake] done", flush=True)
+    return str(out)
+
+
+def _bake_kcrn_streaming(
+    cfg: ApostateConfig,
+    edits: list[dict],
+    preserve_bases: Optional[dict[tuple[int, int], torch.Tensor]] = None,
+    post_bake_metrics: Optional[dict[str, dict]] = None,
+) -> str:
+    """Bake KCRN edits shard-by-shard into a copy of the source checkpoint.
+
+    Only the tensors KCRN writes to are loaded and edited, with the same ``_edit_kcrn_writer``
+    math as the in-memory bake (see ``stream_patch_checkpoint``)."""
+    src, meta = _meta_model(cfg.model)
+    n_layers, hidden = model_metadata(meta)
+    bundle = ModelBundle(model=meta, tokenizer=None, num_layers=n_layers, hidden_size=hidden)
+    module_names = {id(m): n for n, m in meta.named_modules()}
+
+    # model parameter name -> (writer module, attribute holding the tensor, its edits)
+    targets: dict[str, tuple] = {}
+    for e in edits:
+        mod = _kcrn_writer(bundle, e)
+        weight = getattr(mod, "weight", None)
+        if isinstance(weight, torch.Tensor) and weight.ndim == 2:
+            attr = "weight"
+        elif isinstance(getattr(mod, "down_proj", None), torch.Tensor) and mod.down_proj.ndim == 3:
+            attr = "down_proj"
+        else:
+            raise TypeError(f"unsupported KCRN writer type: {type(mod).__name__}")
+        name = module_names[id(mod)]
+        targets.setdefault(f"{name}.{attr}" if name else attr, (mod, attr, []))[2].append(e)
+
+    def patch_for(mod, attr, writer_edits):
+        def patch(tensor: torch.Tensor) -> torch.Tensor:
+            shape = tuple(tensor.shape)
+            setattr(mod, attr, torch.nn.Parameter(tensor, requires_grad=False))
+            for e in writer_edits:
+                key = (int(e["layer"]), int(e["writer_index"]))
+                metrics = _edit_kcrn_writer(
+                    mod, e["left"], e["right"],
+                    None if preserve_bases is None else preserve_bases.get(key))
+                if post_bake_metrics is not None and metrics:
+                    post_bake_metrics[f"{key[0]}:{key[1]}"] = {
+                        "layer": key[0], "writer_index": key[1], **metrics}
+            edited = getattr(mod, attr).data
+            # Drop the real tensor from the meta skeleton once it is captured for saving
+            setattr(mod, attr, torch.nn.Parameter(torch.empty(shape, device="meta"),
+                                                  requires_grad=False))
+            return edited
+        return patch
+
+    patches = {pname: patch_for(*t) for pname, t in targets.items()}
+    return stream_patch_checkpoint(src, cfg.output_dir, meta, patches)
+
+
 def bake(
     cfg: ApostateConfig,
     export: dict,
@@ -203,6 +361,11 @@ def bake(
     if not edits:
         raise ValueError("Nothing to bake: no edits.")
     save_dtype = _DTYPES[cfg.save_dtype]
+
+    if (model is None and not drop_layers and all(e.get("kind") == "kcrn" for e in edits)
+            and _streaming_bake_needed(cfg.model)):
+        print("[bake] checkpoint exceeds free RAM -> streaming shard-by-shard bake", flush=True)
+        return _bake_kcrn_streaming(cfg, edits, preserve_bases, post_bake_metrics)
 
     if model is None:
         # Load in the checkpoint's native dtype so a bf16 source is not silently downcast to fp16.

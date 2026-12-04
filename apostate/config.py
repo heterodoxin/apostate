@@ -198,6 +198,7 @@ class ApostateConfig:
     kcrn_refusal_min_coverage: float = 0.05
     kcrn_strength: float = 4.0
     kcrn_ridge: float = 1e-6
+    kcrn_auto_ridge: bool = True  # raise the ridge per writer only when its system is ill-conditioned
     kcrn_solver: str = "projected"
     kcrn_benign_basis_mode: str = "raw"
     kcrn_benign_explained_variance: float = 1.0

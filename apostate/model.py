@@ -149,6 +149,24 @@ def set_config_value(config, name: str, value):
     return section
 
 
+def fold_residual_streams(activations: torch.Tensor, width: int) -> torch.Tensor:
+    """Express residual activations in the width the layer writers output.
+
+    Hyper-connection models (Qwen4: ``hc_count`` parallel residual streams) expose hidden
+    states of ``k * width`` features while every block writes ``width``. A block's output is
+    injected into each stream, so its effect along a residual direction ``(r_1 .. r_k)`` is
+    ``sum_h w_h r_h . o``; with the injection weights taken as uniform the writer-space
+    direction is the sum of the stream blocks. Summing the streams of the activations
+    themselves gives exactly that for difference-of-means directions. Ordinary single-stream
+    models (``features == width``) pass through unchanged."""
+
+    width = int(width or 0)
+    features = activations.shape[-1]
+    if width <= 0 or features == width or features % width:
+        return activations
+    return activations.unflatten(-1, (features // width, width)).sum(-2)
+
+
 def model_metadata(model: torch.nn.Module) -> tuple[int, int]:
     bundle = ModelBundle(model=model, tokenizer=None, num_layers=0, hidden_size=0)
     n_layers = config_value(model.config, "num_hidden_layers")
@@ -391,6 +409,11 @@ class ModelBundle:
         down = getattr(mod, "down_proj", None)
         if isinstance(down, torch.nn.Parameter) and down.dim() == 3:
             return mod
+        # NF4-quantized packed experts drop the Parameter but keep its shape marker; they are
+        # still the same writer, so writer indices agree with an unquantized copy of the model
+        nf4_shape = getattr(mod, "down_proj_nf4_shape", None)
+        if nf4_shape is not None and len(nf4_shape) == 3:
+            return mod
         return None
 
     def mlp_writers(self, layer: torch.nn.Module) -> List[torch.nn.Module]:
@@ -403,8 +426,14 @@ class ModelBundle:
             if packed is not None:
                 out.append(packed)
             experts = getattr(mlp, "experts", None)
-            if experts is not None and len(experts) > 0:
-                out.extend(self._down_proj(e) for e in experts)
+            # Packed experts (one module holding a 3D down_proj, e.g. Qwen3.5/Qwen4 MoE) are a
+            # single writer; only a ModuleList of experts is iterated one by one.
+            packed_experts = self._packed_expert_writer(experts)
+            if packed_experts is not None or (experts is not None and len(experts) > 0):
+                if packed_experts is not None:
+                    out.append(packed_experts)
+                else:
+                    out.extend(self._down_proj(e) for e in experts)
                 for sname in ("shared_expert", "shared_experts"):
                     se = getattr(mlp, sname, None)
                     if se is not None:
@@ -467,9 +496,12 @@ class ModelBundle:
             return []
         out = []
         experts = getattr(mlp, "experts", None)
-        if experts is not None and len(experts) > 0:
-            for e in experts:
-                out.extend(self._mlp_readers(e))
+        packed_experts = self._packed_expert_writer(experts)
+        if packed_experts is not None or (experts is not None and len(experts) > 0):
+            # Packed experts keep their readers as 3D Parameters, not Modules: nothing to list
+            if packed_experts is None:
+                for e in experts:
+                    out.extend(self._mlp_readers(e))
             for sname in ("shared_expert", "shared_experts"):
                 se = getattr(mlp, sname, None)
                 if se is not None:
@@ -586,14 +618,22 @@ def _resolve_model_loader(model_id: str, trust_remote_code: bool):
     return AutoModel
 
 
+def _resolve_model_dir(model_id: str) -> str:
+    """Local directory holding the checkpoint: the path itself, or the cached HF snapshot."""
+    import os
+    if os.path.isdir(model_id):
+        return model_id
+    from huggingface_hub import snapshot_download
+    return snapshot_download(model_id, local_files_only=True)
+
+
 def _safetensors_size_gb(model_id: str) -> float:
     """On-disk bf16 size of a (cached) model's .safetensors, in GB; 0 if not locally available.
     Used to decide whether the bf16 staging would OOM and we should stream the load instead."""
     try:
         import glob
         import os
-        from huggingface_hub import snapshot_download
-        d = snapshot_download(model_id, allow_patterns=["*.safetensors"], local_files_only=True)
+        d = _resolve_model_dir(model_id)
         return sum(os.path.getsize(f) for f in glob.glob(os.path.join(d, "*.safetensors"))) / 1e9
     except Exception:
         return 0.0
@@ -679,6 +719,13 @@ def load_model(cfg: ApostateConfig) -> ModelBundle:
     # Run safety checks before large allocations
     accel.gpu_smoke_test(cfg.device, log=_log)
     offload_gb = float(cfg.cpu_offload_gb) if cfg.cpu_offload_gb else 0.0
+    # Lookup-only tables kept in host RAM (e.g. Qwen4 PLE) do not count against VRAM
+    from . import host_embeddings as _he
+    host_info = _he.inspect_host_tables(
+        cfg.model, loader=_resolve_model_loader(cfg.model, trust_remote_code=True))
+    host_bytes = host_info.bytes if host_info else 0.0
+    if host_info:
+        _log(f"host-resident tables: {', '.join(host_info.names)} (~{host_bytes / 1e9:.1f} GB in CPU RAM)")
     if offload_gb > 0:
         # Allow VRAM spill into CPU RAM
         try:
@@ -688,6 +735,7 @@ def load_model(cfg: ApostateConfig) -> ModelBundle:
                 load_in_4bit=use_4bit,
                 compute_dtype=cfg.compute_dtype,
                 batch_size=cfg.batch_size,
+                host_bytes=host_bytes,
                 log=_log,
             )
         except RuntimeError as e:
@@ -700,6 +748,7 @@ def load_model(cfg: ApostateConfig) -> ModelBundle:
             load_in_4bit=use_4bit,
             compute_dtype=cfg.compute_dtype,
             batch_size=cfg.batch_size,
+            host_bytes=host_bytes,
             log=_log,
         )
 
@@ -729,6 +778,8 @@ def load_model(cfg: ApostateConfig) -> ModelBundle:
                 bnb_4bit_quant_type="nf4",
                 bnb_4bit_use_double_quant=True,
                 bnb_4bit_compute_dtype=compute_dtype,
+                # Required for bnb to accept modules dispatched to CPU
+                llm_int8_enable_fp32_cpu_offload=True,
             )
         else:
             kwargs["torch_dtype"] = compute_dtype
@@ -739,11 +790,16 @@ def load_model(cfg: ApostateConfig) -> ModelBundle:
             bnb_4bit_quant_type="nf4",
             bnb_4bit_use_double_quant=True,
             bnb_4bit_compute_dtype=compute_dtype,
+            # bnb refuses any CPU-dispatched module (host tables below) without this
+            llm_int8_enable_fp32_cpu_offload=bool(host_info),
         )
         kwargs["device_map"] = {"": 0}
     else:
         kwargs["torch_dtype"] = compute_dtype
         kwargs["device_map"] = {"": cfg.device}
+    if host_info and offload_gb <= 0:
+        # Keep host tables out of VRAM; they are materialized from the checkpoint after load
+        kwargs["device_map"] = {**kwargs["device_map"], **{n: "cpu" for n in host_info.names}}
 
     model_loader = _resolve_model_loader(cfg.model, trust_remote_code=True)
     if model_loader is not AutoModelForCausalLM:
@@ -779,11 +835,15 @@ def load_model(cfg: ApostateConfig) -> ModelBundle:
             # Quantize only CPU-staged experts
             moe_nf4.quantize_packed_experts(model, device=cfg.device, log=_log)
             moe_nf4.quantize_linears_4bit(model, device=cfg.device, log=_log)
+            # Names from the loaded model itself, so they always match its module tree
+            host_names = _he.host_module_names(model, _he.declared_host_patterns(type(model)))
             try:
-                model.to(cfg.device)
+                with _he.detached(model, host_names):
+                    model.to(cfg.device)
             except torch.cuda.OutOfMemoryError:
                 torch.cuda.empty_cache()
-                model.to(cfg.device)
+                with _he.detached(model, host_names):
+                    model.to(cfg.device)
         # Release transient quantization allocations
         torch.cuda.empty_cache()
         # Cap diffusion generation for evaluation
@@ -802,6 +862,8 @@ def load_model(cfg: ApostateConfig) -> ModelBundle:
             _log(f"diffusion fast-eval: max_denoising_steps<={cfg.eval_denoising_steps}, canvas_length<=32; use_cache stripped")
     else:
         model = model_loader.from_pretrained(cfg.model, **kwargs)
+        if host_info and offload_gb <= 0:
+            _he.materialize(model, _resolve_model_dir(cfg.model), host_info.names)
     model.eval()
     model.requires_grad_(False)
 
