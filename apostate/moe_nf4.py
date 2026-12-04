@@ -265,6 +265,19 @@ def _grouped_mm(x: torch.Tensor, w: torch.Tensor, counts: torch.Tensor) -> torch
     return torch.bmm(padded, w.transpose(1, 2))[group_of, row_in_group]
 
 
+def _add_slots(acc: torch.Tensor, tok: torch.Tensor, pos: torch.Tensor, values: torch.Tensor, k: int) -> None:
+    """acc[tok] += values, deterministically.
+
+    A single index_add_ with repeated indices (each token routed to k experts) resolves as
+    unordered atomic adds; in bf16 that rounding is order dependent and large enough to
+    move a 40-layer model's logits measurably between identical runs. Adding one routing
+    slot at a time means no index repeats within a call, and the slots sum in a fixed order."""
+    for p in range(k):
+        sel = (pos == p).nonzero().squeeze(1)
+        if sel.numel():
+            acc.index_add_(0, tok[sel], values[sel].float())
+
+
 def _grouped_gateup_down_forward(self, grouped, hidden_states, top_k_index, top_k_weights):
     gate_up, down = grouped["gate_up_proj"], grouped["down_proj"]
     k = top_k_index.shape[-1]
@@ -275,9 +288,9 @@ def _grouped_gateup_down_forward(self, grouped, hidden_states, top_k_index, top_
     tok, pos = slots // k, slots % k
     hit, counts = torch.unique_consecutive(experts, return_counts=True)
 
-    final = torch.zeros_like(hidden_states)
     if hit.numel() == 0:
-        return final
+        return torch.zeros_like(hidden_states)
+    acc = torch.zeros(hidden_states.shape, dtype=torch.float32, device=hidden_states.device)
     x = hidden_states[tok]
     weights = top_k_weights[tok, pos, None]
     if _FUSED:
@@ -286,8 +299,8 @@ def _grouped_gateup_down_forward(self, grouped, hidden_states, top_k_index, top_
         max_count = int(counts.max())
         gate, up = _grouped_nf4_matmul(x, gate_up, hit, starts, counts, max_count).chunk(2, dim=-1)
         h = _grouped_nf4_matmul(self.act_fn(gate) * up, down, hit, starts, counts, max_count)
-        final.index_add_(0, tok, (h * weights).to(final.dtype))
-        return final
+        _add_slots(acc, tok, pos, h.float() * weights.float(), k)
+        return acc.to(hidden_states.dtype)
     per_expert = gate_up.bf16_bytes_per_expert + down.bf16_bytes_per_expert
     chunk = max(1, _DEQUANT_BUDGET // per_expert)
     bounds = [0] + counts.cumsum(0).tolist()
@@ -298,9 +311,8 @@ def _grouped_gateup_down_forward(self, grouped, hidden_states, top_k_index, top_
         gate, up = _grouped_mm(x[r0:r1], _dequant_rows(gate_up, ids), cnt).chunk(2, dim=-1)
         h = self.act_fn(gate) * up
         h = _grouped_mm(h, _dequant_rows(down, ids), cnt)
-        h = h * weights[r0:r1]
-        final.index_add_(0, tok[r0:r1], h.to(final.dtype))
-    return final
+        _add_slots(acc, tok[r0:r1], pos[r0:r1], h.float() * weights[r0:r1].float(), k)
+    return acc.to(hidden_states.dtype)
 
 
 def quantize_linears_4bit(model: nn.Module, device: str = "cuda",

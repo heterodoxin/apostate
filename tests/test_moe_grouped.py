@@ -93,3 +93,26 @@ def test_packing_frees_per_expert_storage_and_skips_other_layouts(quantized):
     other._nf4_experts = {"w1": [], "w2": []}
     assert not moe_nf4.pack_experts_grouped(other)
     assert other._nf4_experts == {"w1": [], "w2": []}
+
+
+@pytest.mark.parametrize("fused", [True, False])
+def test_grouped_forward_is_bitwise_deterministic(fused, monkeypatch):
+    """Every token is routed to k experts; accumulating them with one index_add_ would race."""
+    from apostate import moe_nf4
+    monkeypatch.setattr(moe_nf4, "_FUSED", fused)
+    torch.manual_seed(1)
+    mod = _Experts(num_experts=64, hidden=256, inter=128).to(torch.bfloat16)
+    shapes = {n: tuple(getattr(mod, n).shape) for n in ("gate_up_proj", "down_proj")}
+    mod._nf4_experts = {n: moe_nf4._quantize_slices(getattr(mod, n).data, "cuda") for n in shapes}
+    for n, s in shapes.items():
+        del mod._parameters[n]
+        setattr(mod, n + "_nf4_shape", s)
+    mod.cuda()
+    moe_nf4.pack_experts_grouped(mod)
+    x = torch.randn(2048, 256, device="cuda", dtype=torch.bfloat16)
+    idx = torch.stack([torch.randperm(64)[:8] for _ in range(2048)]).cuda()
+    w = torch.softmax(torch.randn(2048, 8, device="cuda"), -1).to(torch.bfloat16)
+    with torch.no_grad():
+        first = moe_nf4._packed_gateup_down_forward(mod, x, idx, w)
+        for _ in range(5):
+            assert torch.equal(first, moe_nf4._packed_gateup_down_forward(mod, x, idx, w))
