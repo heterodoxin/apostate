@@ -10,6 +10,7 @@ FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "qwen4_moe_tiny")
 PLE = "model.layers.1.ple.ple_embedding.ngram_embedding"
 VISION_KEY = "model.visual.blocks.0.attn.qkv.weight"
 MTP_KEY = "mtp.fc_embedding.weight"
+MTP_SHARED = "mtp.layers.0.mlp.shared_expert.{}.weight"
 
 
 def qwen4_available() -> bool:
@@ -52,6 +53,11 @@ def build_checkpoint(out) -> torch.Tensor:
     sd = {shipped(k): v for k, v in sd.items()}
     sd[VISION_KEY] = torch.randn(8, 8, dtype=torch.bfloat16)
     sd[MTP_KEY] = torch.randn(8, 8, dtype=torch.bfloat16)
+    # an MTP shared expert the text class never builds: a widened shared expert must widen it too
+    h, f = cfg.hidden_size, cfg.shared_expert_intermediate_size
+    sd[MTP_SHARED.format("gate_proj")] = torch.randn(f, h, dtype=torch.bfloat16)
+    sd[MTP_SHARED.format("up_proj")] = torch.randn(f, h, dtype=torch.bfloat16)
+    sd[MTP_SHARED.format("down_proj")] = torch.randn(h, f, dtype=torch.bfloat16)
     parts = torch.chunk(ple, cfg.split_ngram_parts, dim=0)
     shards = {shipped(f"{PLE}.shard_{i}.weight"): p.contiguous() for i, p in enumerate(parts)}
     # Spread the table over two files, as the real checkpoint spreads it over twelve
