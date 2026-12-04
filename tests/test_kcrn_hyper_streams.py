@@ -103,6 +103,8 @@ def test_ridge_escalates_only_for_ill_conditioned_writers():
 
     cfg = ApostateConfig(method="kcrn")
     cfg.kcrn_solver = "projected"
+    assert cfg.kcrn_auto_ridge is False  # opt-in: escalation edits writers models used to skip
+    cfg.kcrn_auto_ridge = True
     W, R, Kh, Kb = _kcrn_system(near_benign=1e-3)  # condition ~1e6 at the default ridge
     with pytest.raises(KCRNDegeneracyError, match="condition"):
         key_conditional_nulling_projected(
