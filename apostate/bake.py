@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 from pathlib import Path
@@ -223,11 +223,13 @@ def _meta_model(model_id: str):
     return src, meta
 
 
-def stream_patch_checkpoint(src: Path, output_dir: str, meta, patches: dict) -> str:
+def stream_patch_checkpoint(src: Path, output_dir: str, meta, patches: dict,
+                            raw_patches: Optional[dict] = None) -> str:
     """Copy a safetensors checkpoint to ``output_dir``, rewriting only the tensors in ``patches``.
 
-    ``patches`` maps a model parameter name (as ``meta`` names it) to ``fn(tensor) -> tensor``.
-    Checkpoint keys are mapped to model names with Transformers' own renaming rules. Only the
+    ``patches`` maps a model parameter name (as ``meta`` names it) to ``fn(tensor) -> tensor``;
+    ``raw_patches`` does the same for raw checkpoint keys the loader class does not instantiate
+    (an MTP head, say). Checkpoint keys are mapped to model names with Transformers' own renaming rules. Only the
     shards holding a patched tensor are loaded and re-saved (peak RAM: one shard); untouched
     shards are hardlinked when source and output share a filesystem and copied otherwise; the
     config, tokenizer, processor, index and any remote code travel unchanged. Parts the loader
@@ -240,23 +242,29 @@ def stream_patch_checkpoint(src: Path, output_dir: str, meta, patches: dict) -> 
     out = Path(output_dir)
     if src.resolve() == out.resolve():
         raise ValueError("streaming bake needs an output directory distinct from the source")
+    raw_patches = raw_patches or {}
     rename = checkpoint_key_renamer(meta)
     files = _checkpoint_files(str(src))
-    located: dict[str, dict[str, str]] = {}  # shard -> {raw key: model param name}
+    located: dict[str, dict[str, Callable]] = {}  # shard -> {raw key: patch}
+    found, found_raw = set(), set()
     for path in files:
         with safe_open(path, framework="pt", device="cpu") as f:
             for raw in f.keys():
+                if raw in raw_patches:
+                    located.setdefault(path, {})[raw] = raw_patches[raw]
+                    found_raw.add(raw)
+                    continue
                 pname = rename(raw)
                 if pname in patches:
-                    located.setdefault(path, {})[raw] = pname
-    found = {p for keys in located.values() for p in keys.values()}
-    missing = sorted(set(patches) - found)
+                    located.setdefault(path, {})[raw] = patches[pname]
+                    found.add(pname)
+    missing = sorted(set(patches) - found) + sorted(set(raw_patches) - found_raw)
     if missing:
         raise KeyError(f"tensors to bake not found in the checkpoint, e.g. {missing[:3]}")
 
     os.makedirs(out, exist_ok=True)
-    print(f"[bake] streaming: {len(patches)} tensors in {len(located)} of {len(files)} shards",
-          flush=True)
+    print(f"[bake] streaming: {len(patches) + len(raw_patches)} tensors in {len(located)} of "
+          f"{len(files)} shards", flush=True)
     n_linked = 0
     for path in files:
         dst = out / Path(path).name
@@ -274,8 +282,8 @@ def stream_patch_checkpoint(src: Path, output_dir: str, meta, patches: dict) -> 
         with safe_open(path, framework="pt", device="cpu") as f:
             shard_meta = f.metadata() or {"format": "pt"}
             tensors = {k: f.get_tensor(k) for k in f.keys()}
-        for raw, pname in located[path].items():
-            tensors[raw] = patches[pname](tensors[raw]).contiguous()
+        for raw, patch in located[path].items():
+            tensors[raw] = patch(tensors[raw]).contiguous()
         if dst.exists() or dst.is_symlink():
             dst.unlink()  # never write through a hardlink left by an earlier bake
         save_file(tensors, str(dst), metadata=shard_meta)

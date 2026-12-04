@@ -7,7 +7,9 @@ pytest.importorskip("transformers")
 from safetensors import safe_open  # noqa: E402
 from transformers import AutoModelForCausalLM  # noqa: E402
 
-from qwen4_tiny import MTP_KEY, VISION_KEY, meta_model, qwen4_available  # noqa: E402
+import json
+
+from qwen4_tiny import MTP_KEY, MTP_SHARED, VISION_KEY, meta_model, qwen4_available  # noqa: E402
 from apostate import diode, ticv  # noqa: E402
 from apostate.config import ApostateConfig  # noqa: E402
 
@@ -62,7 +64,8 @@ def _tensors(directory):
 def test_streaming_diode_bake_matches_in_memory_bake(tiny_ckpt, tmp_path):
     src, _ = tiny_ckpt
     band = {1, 2}
-    cfg = ApostateConfig(method="diode", model=src, output_dir=str(tmp_path))
+    cfg = ApostateConfig(method="diode", model=src, output_dir=str(tmp_path),
+                         diode_shared_expert_mode="overwrite")
     fit = _synthetic_fit(meta_model(), band)
 
     written = diode._bake_diode_streaming(cfg, band, 1.0, *fit)
@@ -80,7 +83,8 @@ def test_streaming_diode_bake_matches_in_memory_bake(tiny_ckpt, tmp_path):
 def test_streaming_diode_bake_touches_only_band_shared_experts(tiny_ckpt, tmp_path):
     src, _ = tiny_ckpt
     band = {1, 2}
-    cfg = ApostateConfig(method="diode", model=src, output_dir=str(tmp_path))
+    cfg = ApostateConfig(method="diode", model=src, output_dir=str(tmp_path),
+                         diode_shared_expert_mode="overwrite")
     diode._bake_diode_streaming(cfg, band, 1.0, *_synthetic_fit(meta_model(), band))
     before, after = _tensors(src), _tensors(tmp_path)
     changed = {k for k in before if not torch.equal(before[k], after[k])}
@@ -98,3 +102,94 @@ def test_gate_scale_strengthens_the_down_column():
     _, _, plain = diode._neuron_rows(cfg, 1.0, det, act, 0.1, 0, 2.0, hidden)
     _, _, gated = diode._neuron_rows(cfg, 1.0, det, act, 0.1, 0, 2.0, hidden, gscale_li=0.25)
     assert torch.allclose(gated, plain / 0.25)
+
+
+def test_padded_bake_widens_every_shared_expert_and_keeps_the_originals(tiny_ckpt, tmp_path):
+    src, _ = tiny_ckpt
+    band = {1, 2}
+    cfg = ApostateConfig(method="diode", model=src, output_dir=str(tmp_path))  # pad is the default
+    fit = _synthetic_fit(meta_model(), band)
+    written = diode._bake_diode_streaming(cfg, band, 1.0, *fit)
+    assert written == len(band)
+
+    before, after = _tensors(src), _tensors(tmp_path)
+    width = json.loads((tmp_path / "config.json").read_text())["shared_expert_intermediate_size"]
+    assert width == 96  # 64 neurons + 1, rounded up to the 32-block GGUF quantizers need
+    nl = len(ticv._decoder(meta_model()).layers)
+    for li in range(nl):
+        for proj, dim in (("gate_proj", 0), ("up_proj", 0), ("down_proj", 1)):
+            k = f"model.language_model.layers.{li}.mlp.shared_expert.{proj}.weight"
+            assert after[k].shape[dim] == width
+            kept = after[k][:64] if dim == 0 else after[k][:, :64]
+            assert torch.equal(kept, before[k]), k  # original neurons byte-identical
+            extra = after[k][64:] if dim == 0 else after[k][:, 64:]
+            if li in band:
+                assert extra.select(dim, 0).abs().sum() > 0 and extra.narrow(dim, 1, width - 65).abs().sum() == 0
+            else:
+                assert extra.abs().sum() == 0
+    # the MTP head's shared expert agrees with the new config, padded with zeros
+    for proj, dim in (("gate_proj", 0), ("up_proj", 0), ("down_proj", 1)):
+        k = MTP_SHARED.format(proj)
+        assert after[k].shape[dim] == width
+        assert torch.equal(after[k].narrow(dim, 0, 64), before[k])
+        assert after[k].narrow(dim, 64, width - 64).abs().sum() == 0
+    assert torch.equal(before[VISION_KEY], after[VISION_KEY])
+    # the source config is untouched (no write through a hardlink)
+    assert json.loads((Path(src) / "config.json").read_text())["shared_expert_intermediate_size"] == 64
+
+
+def test_padded_bake_at_zero_strength_computes_the_base_function(tiny_ckpt, tmp_path):
+    src, _ = tiny_ckpt
+    band = {1, 2}
+    cfg = ApostateConfig(method="diode", model=src, output_dir=str(tmp_path), diode_strength=0.0)
+    diode._bake_diode_streaming(cfg, band, 1.0, *_synthetic_fit(meta_model(), band))
+    base = AutoModelForCausalLM.from_pretrained(src, dtype=torch.float32)
+    padded = AutoModelForCausalLM.from_pretrained(str(tmp_path), dtype=torch.float32)
+    assert ticv._gated_mlp(ticv._decoder(padded).layers[0]).gate_proj.out_features == 96
+    ids = torch.randint(0, 1000, (2, 7), generator=torch.Generator().manual_seed(0))
+    with torch.no_grad():
+        assert torch.allclose(base(input_ids=ids).logits, padded(input_ids=ids).logits, atol=1e-5)
+
+
+def test_ratio_theta_hits_the_target_when_the_reference_varies():
+    gen = torch.Generator().manual_seed(0)
+    proj = torch.randn(20000, generator=gen)
+    ref = 1.0 + 0.4 * torch.rand(20000, generator=gen) - 0.2  # reference varies +-20%
+    for mode, tol in (("ratio", 0.002), ("raw", None)):
+        theta, ok = diode._calibrate_theta(proj, ref, 0.002, mode)
+        fire = float(((proj - theta * ref) > 0).float().mean())
+        assert ok
+        if tol is not None:
+            assert abs(fire - 0.002) < tol
+    # a reference that changes sign cannot be thresholded
+    _, ok = diode._calibrate_theta(proj, ref - 1.0, 0.002)
+    assert not ok
+
+
+def test_parse_band_accepts_the_cli_string():
+    assert diode._parse_band("0.3,0.78") == (0.3, 0.78)
+    assert diode._parse_band((0.22, 0.78)) == (0.22, 0.78)
+
+
+def test_auto_theta_uses_ratio_only_for_shared_expert_hosts():
+    cfg = ApostateConfig(method="diode")
+    assert diode._theta_mode(meta_model(), cfg) == "ratio"
+    cfg.diode_theta = "raw"
+    assert diode._theta_mode(meta_model(), cfg) == "raw"
+
+
+def test_raw_theta_never_skips_a_layer():
+    proj = torch.randn(1000)
+    _, ok = diode._calibrate_theta(proj, torch.zeros(1000), 0.01, "raw")
+    assert ok
+
+
+def test_auto_theta_keeps_raw_calibration_for_dense_models():
+    from accelerate import init_empty_weights
+    from transformers import Qwen3Config
+    cfg = Qwen3Config(hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+                      num_attention_heads=4, num_key_value_heads=2, vocab_size=100)
+    with init_empty_weights():
+        dense = AutoModelForCausalLM.from_config(cfg)
+    assert diode._theta_mode(dense, ApostateConfig(method="diode")) == "raw"
+    assert not diode._pads_shared_expert(dense, ApostateConfig(method="diode"))
