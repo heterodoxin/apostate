@@ -39,19 +39,36 @@ def _decoder(model):
 
 
 def _premlp_norm(layer):
-    # Resolve the pre-MLP norm
-    for n in ("pre_feedforward_layernorm", "post_attention_layernorm"):
+    # Resolve the module whose output (or first output) is the MLP's input. Hyper-connection
+    # models (Qwen4) have no pre-MLP norm: their mlp_hyper_connection normalizes and mixes the
+    # parallel residual streams and returns (mlp_input, hyper_input, injection_weights).
+    for n in ("pre_feedforward_layernorm", "post_attention_layernorm", "mlp_hyper_connection"):
         m = getattr(layer, n, None)
         if m is not None:
             return m
     raise RuntimeError("ticv: no pre-MLP norm on this layer; unsupported arch")
 
 
+_GATED = ("gate_proj", "up_proj", "down_proj")
+
+
 def _gated_mlp(layer):
     mlp = getattr(layer, "mlp", None)
-    if mlp is None or not all(hasattr(mlp, a) for a in ("gate_proj", "up_proj", "down_proj")):
-        raise RuntimeError("ticv bake needs a gated MLP (gate/up/down proj)")
-    return mlp
+    if mlp is not None and all(hasattr(mlp, a) for a in _GATED):
+        return mlp
+    # MoE blocks: the dense shared expert is the gated MLP every token passes through
+    shared = getattr(mlp, "shared_expert", None) if mlp is not None else None
+    if shared is not None and all(hasattr(shared, a) for a in _GATED):
+        return shared
+    raise RuntimeError("ticv bake needs a gated MLP (gate/up/down proj)")
+
+
+def _shared_expert_gate(layer):
+    """The sigmoid gate scaling a MoE shared expert's output (Qwen2/3/4 MoE), or None."""
+    mlp = getattr(layer, "mlp", None)
+    if mlp is None or _gated_mlp(layer) is mlp:
+        return None
+    return getattr(mlp, "shared_expert_gate", None)
 
 
 def fit_directions(bundle, n_harmful=80):

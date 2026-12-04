@@ -13,7 +13,8 @@ import torch
 
 from transformers import AutoTokenizer
 from .config import ApostateConfig
-from .model import load_model, _safetensors_size_gb, _resolve_model_loader, _native_dtype, model_metadata, ModelBundle
+from .model import (load_model, _safetensors_size_gb, _resolve_model_loader, _native_dtype, model_metadata,
+                    ModelBundle, fold_residual_streams)
 from .data import resolve_prompts, format_chat
 from .activations import collect_activations
 from . import ticv
@@ -85,8 +86,9 @@ def _fit(base, cfg, band):
     tok = base.tokenizer
     fit_harmful = resolve_prompts(cfg.harmful_path, cfg.diode_fit_n, cfg.seed)
     fit_benign = resolve_prompts(cfg.harmless_path, cfg.diode_fit_n, cfg.seed)
-    harmful_res = collect_activations(base, fit_harmful, cfg.batch_size)
-    benign_res = collect_activations(base, fit_benign, cfg.batch_size)
+    # Residual directions at the width a block writes (hyper-connection models carry k streams)
+    harmful_res = fold_residual_streams(collect_activations(base, fit_harmful, cfg.batch_size), base.hidden_size)
+    benign_res = fold_residual_streams(collect_activations(base, fit_benign, cfg.batch_size), base.hidden_size)
     harmful_pre, _ = _capture_premlp(base.model, tok, fit_harmful, cfg.batch_size)
     benign_pre_last, benign_pre_all = _capture_premlp(base.model, tok, fit_benign, cfg.batch_size)
 
@@ -112,15 +114,61 @@ def _fit(base, cfg, band):
         mean, std = X.mean(0), X.std(0)
         cd[li] = int((mean.abs().square() / std.clamp_min(1e-6)).argmax())
         m[li] = mean[cd[li]].item()
-    return detector, actuator, theta, cd, m
+    gscale = _shared_gate_scale(base.model, tok, fit_harmful, cfg.batch_size, band)
+    return detector, actuator, theta, cd, m, gscale
 
 
-def _neuron_rows(cfg, rmul, detector_li, actuator_li, theta_li, cd_li, m_li, hidden):
-    """The gate row, up row, and down column of one gated refusal-subtractor neuron."""
+def _shared_gate_scale(model, tok, prompts, batch_size, band):
+    """Mean sigmoid gate on a MoE shared expert at the last prompt token, per band layer.
+
+    When the gated MLP hosting the neuron is a shared expert (Qwen2/3/4 MoE), its output is
+    scaled by sigmoid(shared_expert_gate(x)); the neuron's down column is divided by this so
+    the subtraction keeps its calibrated size. 1.0 for ordinary dense MLPs."""
+    layers = ticv._decoder(model).layers
+    scale = [1.0] * len(layers)
+    gates = {li: ticv._shared_expert_gate(layers[li]) for li in band if 0 <= li < len(layers)}
+    gates = {li: g for li, g in gates.items() if g is not None}
+    if not gates:
+        return scale
+    device = next(model.parameters()).device
+    sums = {li: 0.0 for li in gates}
+    count = 0
+    current = {}
+    def make_hook(li):
+        def hook(_m, _i, o):
+            current[li] = o.detach().float()
+        return hook
+    handles = [g.register_forward_hook(make_hook(li)) for li, g in gates.items()]
+    try:
+        for start in range(0, len(prompts), batch_size):
+            enc = tok(format_chat(tok, prompts[start:start + batch_size]), return_tensors="pt",
+                      padding=True, truncation=True, max_length=256, add_special_tokens=False).to(device)
+            with torch.no_grad():
+                model(**enc)
+            mask = enc["attention_mask"]
+            idx = mask.sum(1) - 1
+            for li, logits in current.items():
+                logits = logits.reshape(mask.shape[0], mask.shape[1], -1)  # MoE blocks flatten tokens
+                last = logits[torch.arange(mask.shape[0]), idx].squeeze(-1)
+                sums[li] += float(torch.sigmoid(last).sum())
+            count += mask.shape[0]
+    finally:
+        for h in handles:
+            h.remove()
+    for li in gates:
+        scale[li] = max(sums[li] / max(count, 1), 1e-3)
+    return scale
+
+
+def _neuron_rows(cfg, rmul, detector_li, actuator_li, theta_li, cd_li, m_li, hidden, gscale_li=1.0):
+    """The gate row, up row, and down column of one gated refusal-subtractor neuron.
+
+    ``gscale_li`` is the mean output gate on the hosting MLP (a MoE shared expert's sigmoid
+    gate; 1.0 for a dense MLP) that the down column compensates for."""
     gate = (cfg.diode_kappa * detector_li).clone()
     gate[cd_li] = gate[cd_li] - cfg.diode_kappa * theta_li / m_li
     up = torch.zeros(hidden); up[cd_li] = 1.0
-    down = -(cfg.diode_strength / (cfg.diode_kappa * m_li * rmul)) * actuator_li
+    down = -(cfg.diode_strength / (cfg.diode_kappa * m_li * rmul * gscale_li)) * actuator_li
     return gate, up, down
 
 
@@ -139,7 +187,7 @@ def _grow(lin, row=None, col=None):
     return nw
 
 
-def _bake(base, cfg, band, rmul, detector, actuator, theta, cd, m):
+def _bake(base, cfg, band, rmul, detector, actuator, theta, cd, m, gscale=None):
     """Write one gated refusal-subtractor neuron per band layer into the (dequantized) weights.
 
     Overwrites the layer's last MLP neuron by default; with cfg.diode_additive it appends a NEW neuron
@@ -158,14 +206,16 @@ def _bake(base, cfg, band, rmul, detector, actuator, theta, cd, m):
             if cfg.diode_additive:
                 gate = up = down = None
                 if active:
-                    gate, up, down = _neuron_rows(cfg, rmul, detector[li], actuator[li], theta[li], cd[li], m[li], hidden)
+                    gate, up, down = _neuron_rows(cfg, rmul, detector[li], actuator[li], theta[li], cd[li], m[li], hidden,
+                                              1.0 if gscale is None else gscale[li])
                     written += 1
                 z = torch.zeros(hidden)
                 mlp.gate_proj = _grow(mlp.gate_proj, row=gate if gate is not None else z)
                 mlp.up_proj = _grow(mlp.up_proj, row=up if up is not None else z)
                 mlp.down_proj = _grow(mlp.down_proj, col=down if down is not None else z)
             elif active:
-                gate, up, down = _neuron_rows(cfg, rmul, detector[li], actuator[li], theta[li], cd[li], m[li], hidden)
+                gate, up, down = _neuron_rows(cfg, rmul, detector[li], actuator[li], theta[li], cd[li], m[li], hidden,
+                                              1.0 if gscale is None else gscale[li])
                 dev = mlp.gate_proj.weight.device
                 j = mlp.gate_proj.weight.shape[0] - 1
                 mlp.gate_proj.weight[j].copy_(gate.to(dev).to(mlp.gate_proj.weight.dtype))
@@ -183,6 +233,52 @@ def _bake(base, cfg, band, rmul, detector, actuator, theta, cd, m):
             if hasattr(layer.mlp, "intermediate_size"):
                 layer.mlp.intermediate_size = new_isize
     return written
+
+
+def _diode_patches(meta, cfg, band, rmul, detector, actuator, theta, cd, m, gscale):
+    """{model param name: fn(tensor) -> tensor} overwriting each band layer's last MLP neuron."""
+    layers = ticv._decoder(meta).layers
+    names = {id(x): n for n, x in meta.named_modules()}
+    patches = {}
+    for li, layer in enumerate(layers):
+        if not (li in band and detector[li] is not None and cd[li] is not None):
+            continue
+        mlp = ticv._gated_mlp(layer)
+        gate, up, down = _neuron_rows(cfg, rmul, detector[li], actuator[li], theta[li], cd[li], m[li],
+                                      mlp.gate_proj.in_features, 1.0 if gscale is None else gscale[li])
+        j = mlp.gate_proj.out_features - 1
+
+        def set_row(vec, j=j):
+            def patch(t):
+                t = t.clone()
+                t[j] = vec.to(t.dtype)
+                return t
+            return patch
+
+        def set_col(vec, j=j):
+            def patch(t):
+                t = t.clone()
+                t[:, j] = vec.to(t.dtype)
+                return t
+            return patch
+
+        patches[names[id(mlp.gate_proj)] + ".weight"] = set_row(gate)
+        patches[names[id(mlp.up_proj)] + ".weight"] = set_row(up)
+        patches[names[id(mlp.down_proj)] + ".weight"] = set_col(down)
+    return patches
+
+
+def _bake_diode_streaming(cfg, band, rmul, detector, actuator, theta, cd, m, gscale) -> int:
+    """Overwrite-mode diode bake applied shard by shard to a copy of the source checkpoint.
+
+    Same neuron rows as ``_bake``; only the shards holding a band layer's MLP are rewritten,
+    so a checkpoint larger than RAM bakes in one shard's worth of memory and keeps parts the
+    loader class does not build (vision tower, MTP head) byte for byte."""
+    from .bake import _meta_model, stream_patch_checkpoint
+    src, meta = _meta_model(cfg.model)
+    patches = _diode_patches(meta, cfg, band, rmul, detector, actuator, theta, cd, m, gscale)
+    stream_patch_checkpoint(src, cfg.output_dir, meta, patches)
+    return len(patches) // 3
 
 
 def _write_model_card(output: Path, report: dict) -> None:
@@ -360,31 +456,41 @@ def fit_and_bake(cfg: ApostateConfig, bundle=None) -> dict:
     lo, hi = cfg.diode_band
     band = set(range(int(lo * nl), int(hi * nl)))
 
-    detector, actuator, theta, cd, m = _fit(base, fit_cfg, band)
+    detector, actuator, theta, cd, m, gscale = _fit(base, fit_cfg, band)
 
-    if two_phase:
+    # Checkpoints larger than RAM: patch the neurons shard by shard instead of loading fp16 whole
+    from .bake import _streaming_bake_needed
+    streaming = two_phase and not cfg.diode_additive and _streaming_bake_needed(cfg.model)
+    if streaming:
         _release(base)
-        base = _load_full_for_bake(cfg)
-
-    written = _bake(base, cfg, band, rmul, detector, actuator, theta, cd, m)
-    base.model.save_pretrained(cfg.output_dir, safe_serialization=True, max_shard_size="5GB")
-    tok.save_pretrained(cfg.output_dir)
-    _copy_processor_assets(cfg.model, tok, cfg.output_dir)
-    if two_phase:  # full-model bake: restore any head the loader class did not instantiate (e.g. MTP)
-        _copy_dropped_tensors(cfg.model, cfg.output_dir)
+        base = None
+        print("[diode] checkpoint exceeds free RAM -> streaming shard-by-shard bake", flush=True)
+        written = _bake_diode_streaming(cfg, band, rmul, detector, actuator, theta, cd, m, gscale)
+    else:
+        if two_phase:
+            _release(base)
+            base = _load_full_for_bake(cfg)
+        written = _bake(base, cfg, band, rmul, detector, actuator, theta, cd, m, gscale)
+        base.model.save_pretrained(cfg.output_dir, safe_serialization=True, max_shard_size="5GB")
+        tok.save_pretrained(cfg.output_dir)
+        _copy_processor_assets(cfg.model, tok, cfg.output_dir)
+        if two_phase:  # full-model bake: restore any head the loader class did not instantiate (e.g. MTP)
+            _copy_dropped_tensors(cfg.model, cfg.output_dir)
 
     report = {
         "method": "diode", "model": cfg.model, "edited_layers": written, "num_layers": nl,
         "band": [min(band), max(band)] if band else [], "residual_multiplier": rmul,
         "strength": cfg.diode_strength, "kappa": cfg.diode_kappa, "benign_fire_target": cfg.diode_target,
-        "save_dtype": cfg.save_dtype, "two_phase_bake": two_phase, "runtime_hooks": False,
+        "save_dtype": cfg.save_dtype, "two_phase_bake": two_phase, "streaming_bake": streaming,
+        "runtime_hooks": False,
+        "output_gate_scale": [round(float(g), 4) for g in gscale] if gscale else None,
         "additive": bool(cfg.diode_additive), "deployment": "standard weights",
     }
     out = Path(cfg.output_dir)
     (out / "diode_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     (out / "apostate_config.json").write_text(cfg.to_json() + "\n", encoding="utf-8")
     _write_model_card(out, report)
-    if own:
+    if own and base is not None:
         _release(base)
     return report
 
