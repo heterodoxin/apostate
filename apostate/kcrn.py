@@ -473,6 +473,22 @@ def _last_rows(tensor: torch.Tensor, mask: Optional[torch.Tensor]) -> torch.Tens
     return tensor[torch.arange(tensor.shape[0], device=tensor.device), last]
 
 
+def _writer_keys(values: torch.Tensor, mask: Optional[torch.Tensor], all_positions: bool) -> torch.Tensor:
+    """Key rows a writer saw for one batch: its last real position, or every real position."""
+
+    if values.ndim == 2 and mask is not None and values.shape[0] == mask.numel():
+        # MoE blocks flatten [batch, tokens] before their experts (e.g. a shared expert's
+        # down_proj sees [batch*tokens, d]); restore the token axis so last-position keys are
+        # the real last positions rather than every row of the batch
+        values = values.reshape(*mask.shape, values.shape[-1])
+    if all_positions and values.ndim == 3:
+        keys = values.reshape(-1, values.shape[-1])
+        if mask is not None and mask.shape == values.shape[:2]:
+            keys = keys[mask.reshape(-1).bool()]
+        return keys
+    return _last_rows(values, mask)
+
+
 @torch.inference_mode()
 def collect_writer_inputs(
     bundle,
@@ -507,14 +523,7 @@ def collect_writer_inputs(
     def make_hook(layer_idx: int, writer_idx: int):
         def hook(_module, inputs):
             try:
-                values = _input_tensor(inputs)
-                if all_positions and values.ndim == 3:
-                    keys = values.reshape(-1, values.shape[-1])
-                    mask = current_mask[0]
-                    if mask is not None and mask.shape == values.shape[:2]:
-                        keys = keys[mask.reshape(-1).bool()]
-                else:
-                    keys = _last_rows(values, current_mask[0])
+                keys = _writer_keys(_input_tensor(inputs), current_mask[0], all_positions)
             except ValueError:
                 return
             keys = keys.detach().float().cpu()

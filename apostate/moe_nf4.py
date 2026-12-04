@@ -125,7 +125,7 @@ def load_packed_moe_streaming(model_loader, model_id: str, device: str, compute_
     from huggingface_hub import snapshot_download
     from transformers import AutoConfig
 
-    path = snapshot_download(model_id)
+    path = model_id if os.path.isdir(model_id) else snapshot_download(model_id)
     config = AutoConfig.from_pretrained(path, trust_remote_code=True)
     with init_empty_weights(include_buffers=False):
         model = model_loader.from_config(config, trust_remote_code=True)
@@ -135,16 +135,42 @@ def load_packed_moe_streaming(model_loader, model_id: str, device: str, compute_
         for sn in packed_expert_params(mod):
             expert_at[f"{mname}.{sn}" if mname else sn] = (mod, sn)
 
-    stores, patched, n_exp, n_w = {}, set(), 0, 0
+    # Lookup-only tables the architecture keeps off the accelerator (e.g. Qwen4's PLE n-gram
+    # table) are assembled straight into CPU RAM, one row-shard at a time.
+    from . import host_embeddings as _he
+    # Checkpoint keys may use another layout than this class (Qwen4 ships the multimodal
+    # `model.language_model.` prefix); map them with Transformers' own renaming rules.
+    rename = _he.checkpoint_key_renamer(model)
+    model_keys = set(model.state_dict().keys())
+    host_names = _he.host_module_names(model, _he.declared_host_patterns(type(model)))
+    host_asm = {}
+    for hname in host_names:
+        hmod = model.get_submodule(hname)
+        plan = _he.plan_host_table(path, hname, int(hmod.weight.shape[0]),
+                                   int(hmod.weight.shape[1]), rename)
+        host_asm[hname] = _he.HostTableAssembler(plan, torch.bfloat16)
+        log(f"host-resident table {hname}: {plan.rows} x {plan.dim} kept in CPU RAM")
+
+    stores, patched, n_exp, n_w, n_skip = {}, set(), 0, 0, 0
     shards = sorted(glob.glob(os.path.join(path, "*.safetensors")))
     for shard in shards:
         with safe_open(shard, framework="pt", device="cpu") as f:
-            for key in f.keys():
-                if any(s in key for s in skip_substrings):
+            for raw_key in f.keys():
+                if any(s in raw_key for s in skip_substrings):
+                    continue
+                owner = next((a for a in host_asm.values() if a.owns(raw_key)), None)
+                if owner is not None:
+                    owner.feed(raw_key, f.get_tensor(raw_key))
+                    continue
+                key = rename(raw_key)
+                if key not in expert_at and key not in model_keys:
+                    # Parts this class does not have (vision tower, MTP head on a text-only
+                    # load); from_pretrained ignores these as unexpected keys too.
+                    n_skip += 1
                     continue
                 if key in expert_at:
                     mod, sn = expert_at[key]
-                    t = f.get_tensor(key)
+                    t = f.get_tensor(raw_key)
                     stores.setdefault(id(mod), (mod, {}))[1][sn] = _quantize_slices(t, device)
                     setattr(mod, sn + "_nf4_shape", tuple(t.shape))
                     mod._parameters.pop(sn, None)
@@ -155,7 +181,7 @@ def load_packed_moe_streaming(model_loader, model_id: str, device: str, compute_
                         _patch_forward(cls)
                         patched.add(cls)
                 else:
-                    t = f.get_tensor(key)
+                    t = f.get_tensor(raw_key)
                     if t.is_floating_point():
                         t = t.to(compute_dtype)
                     set_module_tensor_to_device(model, key, device, value=t)
@@ -163,6 +189,8 @@ def load_packed_moe_streaming(model_loader, model_id: str, device: str, compute_
                     n_w += 1
     for mod, store in stores.values():
         mod._nf4_experts = store
+    for hname, asm in host_asm.items():
+        _he.install(model, hname, asm.module())
 
     # Quantize linears before restoring tied weights
     def _has(p):
@@ -201,6 +229,7 @@ def load_packed_moe_streaming(model_loader, model_id: str, device: str, compute_
     if meta:
         log(f"WARNING: {len(meta)} non-vision params still on meta after streaming, e.g. {meta[:4]}")
     log(f"streaming packed-MoE load: {n_exp} experts NF4 + {n_w} weights on {device}, "
+        f"{len(host_asm)} host-resident tables, {n_skip} checkpoint keys not in this class, "
         f"{n_tied} encoder leaves tied to decoder; patched {[c.__name__ for c in patched]}")
     return model
 
@@ -210,7 +239,8 @@ def load_packed_moe_streaming(model_loader, model_id: str, device: str, compute_
 def _packed_gateup_down_forward(self, hidden_states, top_k_index, top_k_weights):
     final = torch.zeros_like(hidden_states)
     with torch.no_grad():
-        mask = torch.nn.functional.one_hot(top_k_index, num_classes=self.num_experts).permute(2, 1, 0)
+        # +1 class for the "no expert" sentinel index (skipped below), matching upstream
+        mask = torch.nn.functional.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)
         hit = torch.greater(mask.sum(dim=(-1, -2)), 0).nonzero()
     for ei in hit:
         ei = ei[0]
@@ -231,6 +261,7 @@ def _packed_gateup_down_forward(self, hidden_states, top_k_index, top_k_weights)
 # Shared Qwen and DiffusionGemma expert forward
 _FORWARDS = {
     "Qwen3_5MoeExperts": _packed_gateup_down_forward,
+    "Qwen4MoeTextExperts": _packed_gateup_down_forward,
     "DiffusionGemmaTextExperts": _packed_gateup_down_forward,
 }
 
