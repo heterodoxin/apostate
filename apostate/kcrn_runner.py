@@ -421,7 +421,7 @@ def _ridge_schedule(cfg: ApostateConfig) -> list[float]:
     """Relative ridges to try, starting from the configured one."""
 
     base = float(cfg.kcrn_ridge)
-    if not bool(getattr(cfg, "kcrn_auto_ridge", True)):
+    if not bool(getattr(cfg, "kcrn_auto_ridge", False)):
         return [base]
     return [base] + [r for r in (1e-3, 1e-2, 3e-2, 1e-1) if r > base]
 
