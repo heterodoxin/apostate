@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from typing import List, Tuple
+import os
+
 import torch
 import torch.nn as nn
 
@@ -324,12 +326,20 @@ def quantize_linears_4bit(model: nn.Module, device: str = "cuda",
     ROCm Linear4bit.forward is the patched triton NF4 matmul (see triton_nf4.patch_bnb_linear4bit).
     """
     import bitsandbytes as bnb
+    # APOSTATE_KEEP_BF16="shared_expert,..." keeps matching modules (by full dotted path) in bf16,
+    # e.g. so an evaluation compares a widened shared expert against its base without NF4 block
+    # boundaries moving under it.
+    extra = tuple(x for x in os.environ.get("APOSTATE_KEEP_BF16", "").split(",") if x)
+    skip = tuple(skip) + extra
     count = 0
-    for parent in list(model.modules()):
+    for pname, parent in list(model.named_modules()):
         for cname, child in list(parent.named_children()):
             if not isinstance(child, nn.Linear) or isinstance(child, bnb.nn.Linear4bit):
                 continue
-            if any(s in cname for s in skip):
+            full = f"{pname}.{cname}" if pname else cname
+            if any(s in full for s in skip):
+                if extra:
+                    child.to(device)
                 continue
             new = bnb.nn.Linear4bit(
                 child.in_features, child.out_features, bias=child.bias is not None,

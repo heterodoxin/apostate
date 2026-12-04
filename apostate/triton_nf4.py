@@ -224,6 +224,9 @@ def patch_bnb_linear4bit():
                 and x.is_cuda
                 and x.dtype == torch.bfloat16
                 and not self.training
+                # the kernel reads one absmax per (row, block): rows must hold whole blocks,
+                # which a widened layer (e.g. a 544-wide padded shared expert) need not
+                and x.shape[-1] % self.weight.quant_state.blocksize == 0
             ):
                 bias = self.bias.to(x.dtype) if self.bias is not None else None
                 return nf4_matmul(x, self.weight, self.weight.quant_state, bias=bias)
