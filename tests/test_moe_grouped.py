@@ -149,3 +149,19 @@ def test_sum_slots_matches_slotwise_index_add():
     slot_rows[slots] = torch.arange(slots.numel(), device="cuda")
     moe_nf4._sum_slots(got, slot_rows, values, k)
     assert torch.equal(ref, got)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_fused_slot_sum_kernel_is_bitwise_identical(dtype):
+    from apostate import moe_nf4
+    torch.manual_seed(4)
+    tokens, k, d = 37, 8, 2050  # d not a multiple of the block
+    flat = torch.randint(0, 9, (tokens * k,), device="cuda")
+    slots = (flat < 8).nonzero().squeeze(1)
+    values = torch.randn(slots.numel(), d, device="cuda") * 3
+    slot_rows = torch.full_like(flat, slots.numel())
+    slot_rows[slots] = torch.arange(slots.numel(), device="cuda")
+    ref = torch.zeros(tokens, d, device="cuda")
+    moe_nf4._sum_slots(ref, slot_rows, values, k)
+    got = moe_nf4._summed_slots(slot_rows, values, k, tokens, dtype)
+    assert got.dtype == dtype and torch.equal(ref.to(dtype), got)
