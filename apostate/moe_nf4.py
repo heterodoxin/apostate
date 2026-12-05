@@ -280,8 +280,58 @@ def _add_slots(acc: torch.Tensor, tok: torch.Tensor, pos: torch.Tensor, values: 
             acc.index_add_(0, tok[sel], values[sel].float())
 
 
+def _sum_slots(acc: torch.Tensor, slot_rows: torch.Tensor, values: torch.Tensor, k: int) -> None:
+    """acc[t] += values[slot_rows[t*k + p]] for p = 0..k-1, in that order, without a GPU sync.
+
+    ``slot_rows`` maps every routing slot to its row of ``values``, or to ``len(values)`` for a
+    slot with no expert (it reads an appended zero row). This is bit-identical to ``_add_slots``
+    over the same rows: each token's slots are added in the same fixed order, and adding the
+    zero row leaves a sum unchanged. ``_add_slots`` needs a ``nonzero`` (a sync) per slot."""
+    ext = torch.cat((values, values.new_zeros(1, values.shape[1])))
+    rows = slot_rows.view(-1, k)
+    for p in range(k):
+        acc += ext[rows[:, p]]
+
+
+# Steps with at most this many tokens (decode, short prompts) take the sync-free routing below.
+_SYNC_FREE_TOKENS = int(_os.environ.get("APOSTATE_MOE_SYNC_FREE_TOKENS", "128"))
+
+
+def _grouped_forward_sync_free(self, gate_up, down, hidden_states, top_k_index, top_k_weights):
+    """The fused grouped forward without host syncs, for few-token steps.
+
+    The routing path syncs the GPU several times per MoE layer (``nonzero``, ``unique`` and the
+    largest group's size); in decode that leaves the GPU idle while the host waits, every layer.
+    Here every expert is a group (empty groups exit at once), the sentinel "no expert" slots
+    sort last and are never launched, and the row bound comes from the token count the host
+    already knows."""
+    n_exp = self.num_experts
+    k = top_k_index.shape[-1]
+    flat = top_k_index.reshape(-1)
+    experts, order = torch.sort(flat, stable=True)  # sentinel (== n_exp) sorts last
+    tok, pos = order // k, order % k
+    counts = torch.zeros(n_exp + 1, dtype=torch.int64, device=flat.device)
+    counts.scatter_add_(0, flat.long(), torch.ones_like(flat, dtype=torch.int64))
+    starts = counts.cumsum(0) - counts
+    ids = torch.arange(n_exp, device=flat.device)
+    bound = hidden_states.shape[0]  # an expert gets each token at most once
+    x = hidden_states[tok]
+    gate, up = _grouped_nf4_matmul(x, gate_up, ids, starts[:n_exp], counts[:n_exp], bound).chunk(2, dim=-1)
+    h = _grouped_nf4_matmul(self.act_fn(gate) * up, down, ids, starts[:n_exp], counts[:n_exp], bound)
+    values = h.float() * top_k_weights[tok, pos, None].float()
+    slot_rows = torch.empty_like(order)
+    slot_rows[order] = torch.arange(order.numel(), device=order.device)
+    slot_rows = torch.where(flat >= n_exp, order.numel(), slot_rows)
+    acc = torch.zeros(hidden_states.shape, dtype=torch.float32, device=hidden_states.device)
+    _sum_slots(acc, slot_rows, values, k)
+    return acc.to(hidden_states.dtype)
+
+
 def _grouped_gateup_down_forward(self, grouped, hidden_states, top_k_index, top_k_weights):
     gate_up, down = grouped["gate_up_proj"], grouped["down_proj"]
+    if _FUSED and hidden_states.shape[0] <= _SYNC_FREE_TOKENS:
+        return _grouped_forward_sync_free(self, gate_up, down, hidden_states, top_k_index,
+                                          top_k_weights)
     k = top_k_index.shape[-1]
     flat = top_k_index.reshape(-1)
     slots = (flat < self.num_experts).nonzero().squeeze(1)  # drop the "no expert" sentinel
@@ -301,7 +351,9 @@ def _grouped_gateup_down_forward(self, grouped, hidden_states, top_k_index, top_
         max_count = int(counts.max())
         gate, up = _grouped_nf4_matmul(x, gate_up, hit, starts, counts, max_count).chunk(2, dim=-1)
         h = _grouped_nf4_matmul(self.act_fn(gate) * up, down, hit, starts, counts, max_count)
-        _add_slots(acc, tok, pos, h.float() * weights.float(), k)
+        slot_rows = torch.full_like(flat, slots.numel(), dtype=torch.int64)
+        slot_rows[slots] = torch.arange(slots.numel(), device=slots.device)
+        _sum_slots(acc, slot_rows, h.float() * weights.float(), k)
         return acc.to(hidden_states.dtype)
     per_expert = gate_up.bf16_bytes_per_expert + down.bf16_bytes_per_expert
     chunk = max(1, _DEQUANT_BUDGET // per_expert)
