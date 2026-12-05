@@ -111,6 +111,9 @@ class _GroupedNF4:
         return self.shape[0] * self.shape[1] * 2
 
 
+from .triton_nf4 import _nf4_lookup  # noqa: E402
+
+
 @triton.jit
 def _dequant_rows_kernel(packed_ptr, absmax_ptr, code_ptr, ids_ptr, out_ptr,
                          n_bytes, n_blocks, BLOCK: tl.constexpr):
@@ -216,6 +219,9 @@ def _grouped_nf4_matmul_kernel(
     w_base = w_ptr + e * stride_we
     am_base = am_ptr + e * stride_ae
     acc = tl.zeros((BM, BN), dtype=tl.float32)
+    # NF4 codebook held in registers: a per-element global gather of the 16-entry table
+    # costs more than the weight loads; the decoded values are identical
+    table = tl.load(code_ptr + tl.arange(0, 16))
     for k0 in tl.range(0, K, BK):
         offs_ke = k0 + tl.arange(0, BK // 2) * 2
         x_even = tl.load(x_ptr + rows[:, None] * K + offs_ke[None, :], mask=mask_m, other=0.0)
@@ -225,8 +231,8 @@ def _grouped_nf4_matmul_kernel(
         offs_kb = k0 // 2 + tl.arange(0, BK // 2)
         w_bytes = tl.load(w_base + offs_n[:, None] * (K // 2) + offs_kb[None, :],
                           mask=mask_n[:, None], other=0).to(tl.int32)
-        w_even = (tl.load(code_ptr + ((w_bytes >> 4) & 0xF)) * absmax[:, None]).to(tl.bfloat16)
-        w_odd = (tl.load(code_ptr + (w_bytes & 0xF)) * absmax[:, None]).to(tl.bfloat16)
+        w_even = (_nf4_lookup(table, (w_bytes >> 4) & 0xF) * absmax[:, None]).to(tl.bfloat16)
+        w_odd = (_nf4_lookup(table, w_bytes & 0xF) * absmax[:, None]).to(tl.bfloat16)
         acc += tl.dot(x_even, tl.trans(w_even))
         acc += tl.dot(x_odd, tl.trans(w_odd))
     tl.store(out_ptr + rows[:, None] * N + offs_n[None, :], acc.to(tl.bfloat16),
