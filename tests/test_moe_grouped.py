@@ -116,3 +116,36 @@ def test_grouped_forward_is_bitwise_deterministic(fused, monkeypatch):
         first = moe_nf4._packed_gateup_down_forward(mod, x, idx, w)
         for _ in range(5):
             assert torch.equal(first, moe_nf4._packed_gateup_down_forward(mod, x, idx, w))
+
+
+@pytest.mark.parametrize("tokens,sentinel", [(1, 0), (16, 0), (16, 3), (96, 5)])
+def test_sync_free_decode_path_is_bitwise_identical(quantized, tokens, sentinel, monkeypatch):
+    """Few-token steps skip the routing syncs; the output must not change by a single bit."""
+    from apostate import moe_nf4
+    monkeypatch.setattr(moe_nf4, "_FUSED", True)
+    mod, _ = quantized
+    moe_nf4.pack_experts_grouped(mod)
+    x = torch.randn(tokens, 128, device="cuda", dtype=torch.bfloat16)
+    idx, w = _route(tokens, 4, mod.num_experts, sentinel)
+    with torch.no_grad():
+        monkeypatch.setattr(moe_nf4, "_SYNC_FREE_TOKENS", 0)
+        synced = moe_nf4._packed_gateup_down_forward(mod, x, idx, w)
+        monkeypatch.setattr(moe_nf4, "_SYNC_FREE_TOKENS", 10**9)
+        sync_free = moe_nf4._packed_gateup_down_forward(mod, x, idx, w)
+    assert torch.equal(synced, sync_free)
+
+
+def test_sum_slots_matches_slotwise_index_add():
+    from apostate import moe_nf4
+    torch.manual_seed(3)
+    tokens, k, d = 40, 4, 32
+    flat = torch.randint(0, 9, (tokens * k,), device="cuda")  # 8 == "no expert"
+    slots = (flat < 8).nonzero().squeeze(1)
+    values = torch.randn(slots.numel(), d, device="cuda")
+    ref = torch.zeros(tokens, d, device="cuda")
+    moe_nf4._add_slots(ref, slots // k, slots % k, values, k)
+    got = torch.zeros(tokens, d, device="cuda")
+    slot_rows = torch.full_like(flat, slots.numel())
+    slot_rows[slots] = torch.arange(slots.numel(), device="cuda")
+    moe_nf4._sum_slots(got, slot_rows, values, k)
+    assert torch.equal(ref, got)
