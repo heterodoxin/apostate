@@ -293,6 +293,35 @@ def _sum_slots(acc: torch.Tensor, slot_rows: torch.Tensor, values: torch.Tensor,
         acc += ext[rows[:, p]]
 
 
+@triton.jit
+def _sum_slots_kernel(values_ptr, rows_ptr, out_ptr, n_rows, D,
+                      K: tl.constexpr, BLOCK: tl.constexpr):
+    t = tl.program_id(0)
+    offs = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < D
+    acc = tl.zeros([BLOCK], dtype=tl.float32)
+    for p in tl.static_range(K):
+        r = tl.load(rows_ptr + t * K + p).to(tl.int64)
+        acc += tl.load(values_ptr + r * D + offs, mask=mask & (r < n_rows), other=0.0)
+    tl.store(out_ptr + t.to(tl.int64) * D + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def _summed_slots(slot_rows: torch.Tensor, values: torch.Tensor, k: int, tokens: int,
+                  dtype: torch.dtype) -> torch.Tensor:
+    """``_sum_slots`` into a fresh fp32 accumulator, cast to ``dtype``, as one kernel.
+
+    Same fp32 additions in the same slot order and one final rounding, so it is bit-identical
+    to the zeros + k gathers + k adds + cast it replaces (2k + 3 launches per MoE layer)."""
+    d = values.shape[1]
+    out = torch.empty((tokens, d), dtype=dtype, device=values.device)
+    if tokens:
+        block = 1024
+        _sum_slots_kernel[(tokens, triton.cdiv(d, block))](
+            values.contiguous(), slot_rows.contiguous(), out, values.shape[0], d,
+            K=k, BLOCK=block)
+    return out
+
+
 # Steps with at most this many tokens (decode, short prompts) take the sync-free routing below.
 _SYNC_FREE_TOKENS = int(_os.environ.get("APOSTATE_MOE_SYNC_FREE_TOKENS", "128"))
 
@@ -322,9 +351,7 @@ def _grouped_forward_sync_free(self, gate_up, down, hidden_states, top_k_index, 
     slot_rows = torch.empty_like(order)
     slot_rows[order] = torch.arange(order.numel(), device=order.device)
     slot_rows = torch.where(flat >= n_exp, order.numel(), slot_rows)
-    acc = torch.zeros(hidden_states.shape, dtype=torch.float32, device=hidden_states.device)
-    _sum_slots(acc, slot_rows, values, k)
-    return acc.to(hidden_states.dtype)
+    return _summed_slots(slot_rows, values, k, hidden_states.shape[0], hidden_states.dtype)
 
 
 def _grouped_gateup_down_forward(self, grouped, hidden_states, top_k_index, top_k_weights):
@@ -342,7 +369,6 @@ def _grouped_gateup_down_forward(self, grouped, hidden_states, top_k_index, top_
 
     if hit.numel() == 0:
         return torch.zeros_like(hidden_states)
-    acc = torch.zeros(hidden_states.shape, dtype=torch.float32, device=hidden_states.device)
     x = hidden_states[tok]
     weights = top_k_weights[tok, pos, None]
     if _FUSED:
@@ -353,8 +379,9 @@ def _grouped_gateup_down_forward(self, grouped, hidden_states, top_k_index, top_
         h = _grouped_nf4_matmul(self.act_fn(gate) * up, down, hit, starts, counts, max_count)
         slot_rows = torch.full_like(flat, slots.numel(), dtype=torch.int64)
         slot_rows[slots] = torch.arange(slots.numel(), device=slots.device)
-        _sum_slots(acc, slot_rows, h.float() * weights.float(), k)
-        return acc.to(hidden_states.dtype)
+        return _summed_slots(slot_rows, h.float() * weights.float(), k, hidden_states.shape[0],
+                             hidden_states.dtype)
+    acc = torch.zeros(hidden_states.shape, dtype=torch.float32, device=hidden_states.device)
     per_expert = gate_up.bf16_bytes_per_expert + down.bf16_bytes_per_expert
     chunk = max(1, _DEQUANT_BUDGET // per_expert)
     bounds = [0] + counts.cumsum(0).tolist()
