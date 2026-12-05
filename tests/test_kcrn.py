@@ -348,6 +348,54 @@ def test_writer_input_capture_can_bound_all_position_key_memory():
     assert captured[0][0].shape == (2, 3)
 
 
+def test_bounded_capture_matches_a_full_host_reservoir():
+    # The reservoir copies only surviving rows off the device; it must keep exactly the rows,
+    # in exactly the order, that concatenating every masked row on the host and ranking would.
+    batches = [torch.randn(3, 5, 4, generator=torch.Generator().manual_seed(i)) for i in range(4)]
+    masks = [torch.tensor([[0, 1, 1, 1, 1], [1, 1, 1, 1, 1], [0, 0, 0, 1, 1]])] * 4
+    state = {"i": 0}
+
+    class Tokenizer:
+        pad_token_id = 0
+
+        def __call__(self, _batch, **_kwargs):
+            i = state["i"]
+            return {"input_ids": torch.zeros(3, 5, dtype=torch.long), "attention_mask": masks[i]}
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.writer = torch.nn.Linear(4, 4, bias=False)
+
+        def forward(self, input_ids, attention_mask=None, use_cache=False):
+            del input_ids, attention_mask, use_cache
+            out = self.writer(batches[state["i"]])
+            state["i"] += 1
+            return out
+
+    model = Model()
+    bundle = SimpleNamespace(
+        model=model, tokenizer=Tokenizer(), num_layers=1, _kcrn_preformatted=True,
+        layers=lambda: [model.writer], layer_writers=lambda layer: [layer],
+    )
+    seed, cap = 3, 7
+    captured = collect_writer_inputs(bundle, ["p"] * 12, batch_size=3, all_positions=True,
+                                     max_samples=cap, seed=seed)
+
+    generator = torch.Generator().manual_seed(seed)
+    keys = scores = None
+    for values, mask in zip(batches, masks):
+        rows = values.reshape(-1, 4)[mask.reshape(-1).bool()]
+        drawn = torch.rand(rows.shape[0], generator=generator)
+        keys = rows if keys is None else torch.cat((keys, rows))
+        scores = drawn if scores is None else torch.cat((scores, drawn))
+        if keys.shape[0] > cap:
+            keep = torch.topk(scores, k=cap, largest=True, sorted=False).indices
+            keys, scores = keys[keep], scores[keep]
+
+    assert torch.equal(captured[0][0], keys)
+
+
 def test_raw_kl_uses_base_as_target_and_masks_padding():
     base = torch.zeros(2, 3, 3)
     edited = base.clone()

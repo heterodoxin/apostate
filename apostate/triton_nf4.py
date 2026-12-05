@@ -88,6 +88,13 @@ def dequant_absmax(quant_state: object) -> torch.Tensor:
     return result
 
 
+@triton.jit
+def _nf4_lookup(table, idx):
+    """table[idx] for a [16] register table and a 2-D index tile."""
+    flat = tl.reshape(idx, (idx.shape[0] * idx.shape[1],))
+    return tl.reshape(tl.gather(table, flat, 0), (idx.shape[0], idx.shape[1]))
+
+
 # Fused NF4 GEMM for RDNA4 WMMA
 
 @triton.autotune(
@@ -128,6 +135,9 @@ def _nf4_matmul_kernel(
     offs_n = pid_n * BN + tl.arange(0, BN)
 
     acc = tl.zeros((BM, BN), dtype=tl.float32)
+    # NF4 codebook held in registers: a per-element global gather of the 16-entry table
+    # costs more than the weight loads; the decoded values are identical
+    table = tl.load(code_ptr + tl.arange(0, 16))
 
     for k0 in tl.range(0, K, BK):
         offs_ke = k0 + tl.arange(0, BK // 2) * 2   # even K indices
@@ -156,8 +166,8 @@ def _nf4_matmul_kernel(
         ).to(tl.int32)
 
         # Decode NF4 weights for WMMA
-        w_even = (tl.load(code_ptr + ((w_bytes >> 4) & 0xF)) * absmax[:, None]).to(tl.bfloat16)
-        w_odd  = (tl.load(code_ptr + (w_bytes & 0xF))         * absmax[:, None]).to(tl.bfloat16)
+        w_even = (_nf4_lookup(table, (w_bytes >> 4) & 0xF) * absmax[:, None]).to(tl.bfloat16)
+        w_odd = (_nf4_lookup(table, w_bytes & 0xF) * absmax[:, None]).to(tl.bfloat16)
 
         # Accumulate with RDNA4 WMMA
         acc += tl.dot(x_even, tl.trans(w_even), allow_tf32=True)
@@ -224,6 +234,9 @@ def patch_bnb_linear4bit():
                 and x.is_cuda
                 and x.dtype == torch.bfloat16
                 and not self.training
+                # the kernel reads one absmax per (row, block): rows must hold whole blocks,
+                # which a widened layer (e.g. a 544-wide padded shared expert) need not
+                and x.shape[-1] % self.weight.quant_state.blocksize == 0
             ):
                 bias = self.bias.to(x.dtype) if self.bias is not None else None
                 return nf4_matmul(x, self.weight, self.weight.quant_state, bias=bias)

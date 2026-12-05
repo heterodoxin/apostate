@@ -167,6 +167,20 @@ class ApostateConfig:
     diode_fit_n: int = 160
     diode_band: tuple = (0.22, 0.78)
     diode_additive: bool = False  # True appends new gated neurons; False overwrites existing ones
+    # Threshold calibration: "ratio" calibrates the quantity that decides firing, (d.x) / (x[cd]/m),
+    # and skips layers whose x[cd] changes sign; "raw" calibrates d.x alone, which matches "ratio"
+    # only while x[cd] is near-constant (it is not on Qwen4, where it varies 20-55% and the gate
+    # leaks). "auto" uses ratio for MoE shared-expert hosts (validated on Qwen4) and raw otherwise
+    # (dense models such as Qwen3, whose reference dim the ratio test would reject).
+    diode_theta: str = "auto"
+    # Divide the neuron by a MoE shared expert's mean output gate. Off by default: on Qwen4 the
+    # compensation (~6x) oversteers, lowering delivery while raising KL.
+    diode_gate_compensation: bool = False
+    # Shared-expert hosts (MoE): "pad" appends the neuron, widening the shared expert to the next
+    # multiple of diode_pad_multiple so GGUF quantizers keep a 32-block type; "overwrite" reuses
+    # the last neuron (costs ~0.05 KL on Qwen4's 512-wide shared experts).
+    diode_shared_expert_mode: str = "pad"
+    diode_pad_multiple: int = 32
 
     kcrn_edits: Optional[str] = None
     kcrn_force: bool = False
@@ -198,6 +212,7 @@ class ApostateConfig:
     kcrn_refusal_min_coverage: float = 0.05
     kcrn_strength: float = 4.0
     kcrn_ridge: float = 1e-6
+    kcrn_auto_ridge: bool = False  # opt in: raise the ridge per writer only when its system is ill-conditioned (Qwen4)
     kcrn_solver: str = "projected"
     kcrn_benign_basis_mode: str = "raw"
     kcrn_benign_explained_variance: float = 1.0

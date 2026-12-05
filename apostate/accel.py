@@ -201,6 +201,7 @@ def preflight_vram(
     compute_dtype: str,
     batch_size: int = 24,
     n_params: Optional[int] = None,
+    host_bytes: float = 0.0,
     log=print,
 ) -> None:
     # Reject models that clearly exceed free VRAM
@@ -230,7 +231,12 @@ def preflight_vram(
         log("warning: " + msg + " loading without a memory guard.")
         return
 
-    weights = weight_bytes
+    # Host-resident tables live in CPU RAM, not VRAM: check RAM, then drop them from the GPU budget
+    if host_bytes:
+        from .host_embeddings import check_host_ram
+        import psutil as _psutil
+        check_host_ram(host_bytes, _psutil.virtual_memory().available)
+    weights = max(0.0, weight_bytes - host_bytes)
     overhead = weights * 0.15                      # loader copies / temporary buffers
     headroom = max(1.5e9, batch_size * 5e7)        # activations + kv cache, scales a bit
     need = weights + overhead + headroom

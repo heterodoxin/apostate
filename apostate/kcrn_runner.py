@@ -48,7 +48,7 @@ from .kcrn import (
     select_writer_targets,
     writer_matrix,
 )
-from .model import load_model
+from .model import load_model, fold_residual_streams
 
 
 def _finite_json(value):
@@ -316,6 +316,17 @@ for how you use it.
     (output / "README.md").write_text(text, encoding="utf-8")
 
 
+def _save_fitted_edits(path: Path, edits: list[dict], strength: float, ridge: float) -> Path:
+    """Write fitted edits in the format ``--kcrn-edits`` / ``_load_saved_edits`` reads."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({
+        "edits": [{k: (v.detach().cpu() if isinstance(v, torch.Tensor) else v)
+                   for k, v in e.items()} for e in edits],
+        "metadata": {"strength": strength, "ridge": ridge},
+    }, path)
+    return path
+
+
 def _load_saved_edits(path: str) -> tuple[list[dict], dict]:
     saved = torch.load(path, map_location="cpu", weights_only=False)
     if isinstance(saved, dict):
@@ -333,6 +344,20 @@ def _load_saved_edits(path: str) -> tuple[list[dict], dict]:
         if "layer" not in edit or "writer_index" not in edit:
             raise ValueError(f"edit {index} lacks layer and writer indices")
     return edits, metadata if isinstance(metadata, dict) else {}
+
+
+def _writer_space(bundle, activations: torch.Tensor) -> torch.Tensor:
+    """Residual activations at writer width (see model.fold_residual_streams)."""
+
+    return fold_residual_streams(activations, int(getattr(bundle, "hidden_size", 0) or 0))
+
+
+def _residual_activations(bundle, prompts: list[str], batch_size: int) -> torch.Tensor:
+    return _writer_space(bundle, collect_activations(bundle, prompts, batch_size))
+
+
+def _response_residual_activations(bundle, prompts, responses, batch_size: int) -> torch.Tensor:
+    return _writer_space(bundle, collect_response_activations(bundle, prompts, responses, batch_size))
 
 
 def _refusal_basis(cfg: ApostateConfig, harmful: torch.Tensor, benign: torch.Tensor) -> torch.Tensor:
@@ -392,14 +417,61 @@ def _head_refusal_basis(cfg: ApostateConfig, bundle) -> torch.Tensor:
     return basis.contiguous()
 
 
+def _ridge_schedule(cfg: ApostateConfig) -> list[float]:
+    """Relative ridges to try, starting from the configured one."""
+
+    base = float(cfg.kcrn_ridge)
+    if not bool(getattr(cfg, "kcrn_auto_ridge", False)):
+        return [base]
+    return [base] + [r for r in (1e-3, 1e-2, 3e-2, 1e-1) if r > base]
+
+
+def _projected_with_ridge_escalation(cfg: ApostateConfig, matrix, refusal, harmful_keys, benign_keys):
+    """Solve projected KCRN, raising the relative ridge only while the system is too ill-conditioned.
+
+    Some architectures (Qwen4) yield harmful-key systems with condition numbers of 1e4+ that the
+    max-condition safeguard rejects outright, leaving almost no writer editable. Tikhonov damping
+    of the poorly determined directions brings them inside the bound; writers that already pass
+    at the configured ridge are solved exactly as before. Other degeneracies are not retried."""
+
+    schedule = _ridge_schedule(cfg)
+    last = None
+    for ridge in schedule:
+        try:
+            update = key_conditional_nulling_projected(
+                matrix,
+                refusal,
+                harmful_keys,
+                benign_keys,
+                strength=cfg.kcrn_strength,
+                ridge=ridge,
+                min_projected_energy=cfg.kcrn_min_projected_energy,
+                max_condition=cfg.kcrn_max_condition,
+                max_relative_update=cfg.kcrn_max_relative_update,
+                svd_tolerance=cfg.kcrn_basis_tolerance,
+                explained_variance=cfg.kcrn_benign_explained_variance,
+            )
+        except KCRNDegeneracyError as exc:
+            if "condition" not in exc.diagnostics:
+                raise  # not an ill-conditioning failure: more ridge cannot help
+            last = exc
+            continue
+        update.diagnostics["ridge_escalated"] = ridge != schedule[0]
+        return update
+    raise last
+
+
 def _fit_edits(
     cfg: ApostateConfig,
     bundle,
     fit_harmful: list[str],
     fit_benign: list[str],
+    diagnostics: Optional[list[dict]] = None,
 ) -> tuple[list[dict], list[dict], list[dict], dict[tuple[int, int], torch.Tensor]]:
-    harmful_activations = collect_activations(bundle, fit_harmful, cfg.batch_size)
-    benign_activations = collect_activations(bundle, fit_benign, cfg.batch_size)
+    """Fit KCRN edits. If ``diagnostics`` is given, every candidate writer's certificate is
+    appended to it with a ``status`` (applied, not_selected, skipped_*) and any skip reason."""
+    harmful_activations = _residual_activations(bundle, fit_harmful, cfg.batch_size)
+    benign_activations = _residual_activations(bundle, fit_benign, cfg.batch_size)
     layer_spec = (cfg.kcrn_layers or "auto").strip().lower()
     selected_layers = None if layer_spec == "auto" else parse_index_spec(
         layer_spec, bundle.num_layers, "layer"
@@ -500,13 +572,13 @@ def _fit_edits(
             max(1, int(cfg.kcrn_refusal_response_tokens)),
             cfg.batch_size,
         )
-        response_harmful_activations = collect_response_activations(
+        response_harmful_activations = _response_residual_activations(
             bundle,
             response_harmful,
             harmful_responses,
             cfg.batch_size,
         )
-        response_benign_activations = collect_response_activations(
+        response_benign_activations = _response_residual_activations(
             bundle,
             response_benign,
             benign_responses,
@@ -551,19 +623,8 @@ def _fit_edits(
         solver = (cfg.kcrn_solver or "").strip().lower()
         try:
             if solver == "projected":
-                update = key_conditional_nulling_projected(
-                    matrix,
-                    refusal,
-                    harmful_keys,
-                    benign_keys,
-                    strength=cfg.kcrn_strength,
-                    ridge=cfg.kcrn_ridge,
-                    min_projected_energy=cfg.kcrn_min_projected_energy,
-                    max_condition=cfg.kcrn_max_condition,
-                    max_relative_update=cfg.kcrn_max_relative_update,
-                    svd_tolerance=cfg.kcrn_basis_tolerance,
-                    explained_variance=cfg.kcrn_benign_explained_variance,
-                )
+                update = _projected_with_ridge_escalation(
+                    cfg, matrix, refusal, harmful_keys, benign_keys)
             elif solver == "original":
                 update = key_conditional_nulling(
                     matrix,
@@ -619,6 +680,11 @@ def _fit_edits(
         )
         certificate["priority"] = priority
         if priority is None:
+            certificate["status"] = "skipped_priority"
+            certificate["skip_reason"] = (
+                f"delta_fro {certificate['delta_fro']:.6g} (max {cfg.kcrn_max_delta_norm}) or "
+                f"condition {certificate['condition']:.6g} (max {cfg.kcrn_max_condition}) out of bounds")
+            certificates.append(certificate)
             continue
         candidates.append({
             "priority": priority,
@@ -630,15 +696,23 @@ def _fit_edits(
             "kind": "kcrn",
             "layer": layer_index,
             "writer_index": writer_index,
+            "writer": _writer_label(layer, writer),
             "left": update.left.detach().cpu(),
             "right": update.right.detach().cpu(),
             },
         })
+    if diagnostics is not None:
+        diagnostics.extend(certificates)
     if not candidates:
         raise RuntimeError("KCRN found no stable writer updates within the configured bounds")
     candidates.sort(key=lambda item: item["priority"], reverse=True)
     target_limit = int(cfg.kcrn_target_writers)
     selected = candidates if target_limit <= 0 else candidates[:target_limit]
+    if diagnostics is not None:
+        chosen = {id(item) for item in selected}
+        for item in candidates:
+            diagnostics.append({**item["certificate"],
+                                "status": "applied" if id(item) in chosen else "not_selected"})
     preserve_bases = {
         (int(item["edit"]["layer"]), int(item["edit"]["writer_index"])): item["preserve_basis"]
         for item in selected
@@ -697,13 +771,13 @@ def _aggressive_refusal_bases(
         max(1, int(cfg.kcrn_refusal_response_tokens)),
         cfg.batch_size,
     )
-    harmful_response_activations = collect_response_activations(
+    harmful_response_activations = _response_residual_activations(
         bundle,
         response_harmful,
         harmful_responses,
         cfg.batch_size,
     )
-    benign_response_activations = collect_response_activations(
+    benign_response_activations = _response_residual_activations(
         bundle,
         response_benign,
         benign_responses,
@@ -762,8 +836,8 @@ def _fit_aggressive_edits(
         )
     baseline_trials = tuple(baseline_trials)
 
-    harmful_activations = collect_activations(bundle, fit_harmful, cfg.batch_size)
-    benign_activations = collect_activations(bundle, fit_benign, cfg.batch_size)
+    harmful_activations = _residual_activations(bundle, fit_harmful, cfg.batch_size)
+    benign_activations = _residual_activations(bundle, fit_benign, cfg.batch_size)
     layer_spec = (cfg.kcrn_layers or "auto").strip().lower()
     selected_layers = None if layer_spec == "auto" else parse_index_spec(
         layer_spec, bundle.num_layers, "layer"
@@ -970,6 +1044,7 @@ def _fit_aggressive_edits(
                             "kind": "kcrn",
                             "layer": key[0],
                             "writer_index": key[1],
+                            "writer": _writer_label(bundle.layers()[key[0]], writer),
                             "left": update.left.detach().cpu(),
                             "right": update.right.detach().cpu(),
                         },
@@ -1436,6 +1511,7 @@ def run(cfg: ApostateConfig, command: Optional[str] = None) -> dict:
     hidden_size = int(bundle.hidden_size)
     targets = []
     certificates = []
+    candidate_certificates: list[dict] = []
     source_metadata = {}
     preserve_bases = {}
     aggressive_controller = {}
@@ -1491,7 +1567,7 @@ def run(cfg: ApostateConfig, command: Optional[str] = None) -> dict:
                 flush=True,
             )
             edits, targets, certificates, preserve_bases = _fit_edits(
-                cfg, bundle, fit_harmful, fit_benign
+                cfg, bundle, fit_harmful, fit_benign, diagnostics=candidate_certificates
             )
         if not (aggressive and not cfg.kcrn_edits):
             base_cache = _cache_full_position_logits(
@@ -1510,6 +1586,11 @@ def run(cfg: ApostateConfig, command: Optional[str] = None) -> dict:
             int(cfg.kcrn_kl_max_length),
             prefix="heldout",
         )
+        if not cfg.kcrn_edits:
+            # Persist the fit before baking: a bake failure must not cost a full refit
+            edits_path = _save_fitted_edits(Path(cfg.output_dir) / "kcrn_edits.pt", edits,
+                                            cfg.kcrn_strength, cfg.kcrn_ridge)
+            print(f"[kcrn] saved fitted edits to {edits_path} (rebake with --kcrn-edits)", flush=True)
         print("[kcrn] baking fixed factors into a standalone checkpoint", flush=True)
         post_bake_metrics = {}
         bake(
@@ -1646,6 +1727,8 @@ def run(cfg: ApostateConfig, command: Optional[str] = None) -> dict:
         "benign_holdout_source": cfg.kl_eval_path,
         "targets": targets,
         "certificates": certificates,
+        # every writer KCRN considered, with why it was or was not edited
+        "candidate_certificates": candidate_certificates,
         "factor_storage_bytes": int(sum(
             edit["left"].numel() * edit["left"].element_size()
             + edit["right"].numel() * edit["right"].element_size()
